@@ -9,6 +9,11 @@ on:
         required: true
         default: v0.1.2
         type: string
+      artifact_run_id:
+        description: Optional prior run ID whose Windows build and export test succeeded
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: read
@@ -19,7 +24,7 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && inputs.artifact_run_id == ''
     runs-on: windows-latest
     timeout-minutes: 40
     env:
@@ -87,19 +92,43 @@ jobs:
 
   publish:
     needs: build
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (needs.build.result == 'success' ||
+       (needs.build.result == 'skipped' && inputs.artifact_run_id != ''))
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     env:
       GH_TOKEN: ${{ github.token }}
       RELEASE_TAG: ${{ inputs.tag }}
       GH_REPO: ${{ github.repository }}
+      SOURCE_RUN_ID: ${{ inputs.artifact_run_id || github.run_id }}
     steps:
+      - name: Verify the source run built and tested these assets
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SOURCE_RUN_ID" =~ ^[0-9]+$ ]]
+          run=$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID")
+          test "$(jq -r .path <<< "$run")" = '.github/workflows/windows-release.yml'
+          test "$(jq -r .head_repository.full_name <<< "$run")" = "$GH_REPO"
+          jobs=$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN_ID/jobs")
+          jq -e '.jobs[] | select(.name == "build" and .conclusion == "success") |
+            .steps[] | select(.name == "Export and verify a video from the extracted ZIP" and .conclusion == "success")' <<< "$jobs"
+          echo "sha=$(jq -r .head_sha <<< "$run")" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@v8
         with:
           name: tested-windows-release
+          github-token: ${{ github.token }}
+          run-id: ${{ env.SOURCE_RUN_ID }}
       - name: Publish the tested Windows assets
         shell: bash
+        env:
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
         run: |
           set -euo pipefail
           version="${RELEASE_TAG#v}"
@@ -111,7 +140,7 @@ jobs:
           sources_sha=$(sha256sum "$sources" | cut -d' ' -f1)
 
           if existing_tag=$(gh api "repos/$GH_REPO/commits/$RELEASE_TAG" --jq .sha 2>/dev/null); then
-            test "$existing_tag" = "$GITHUB_SHA"
+            test "$existing_tag" = "$SOURCE_SHA"
           fi
           if ! gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft; then
             notes="Windows x64 免安装预览版。完整解压 ZIP，打开 3D Tracker.exe。在活动信息中选择 examples/synthetic-track.kml，设置 720P、时长和输出目录，再点生成影片。
@@ -122,12 +151,17 @@ jobs:
 
           Installation ZIP SHA-256: $app_sha
           Third-party source ZIP SHA-256: $sources_sha"
-            gh release create "$RELEASE_TAG" --target "$GITHUB_SHA" --draft --prerelease \
+            gh release create "$RELEASE_TAG" --target "$SOURCE_SHA" --draft --prerelease \
               --title "3D Tracker $RELEASE_TAG · Windows x64 Preview" --notes "$notes"
           fi
 
           test "$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft)" = true
-          test "$(gh release view "$RELEASE_TAG" --json targetCommitish --jq .targetCommitish)" = "$GITHUB_SHA"
+          # An existing tag determines the release commit; the UI may store a
+          # branch name or an abbreviated SHA in targetCommitish.
+          if [[ -z "$existing_tag" ]]; then
+            target=$(gh release view "$RELEASE_TAG" --json targetCommitish --jq .targetCommitish)
+            test "$(gh api "repos/$GH_REPO/commits/$target" --jq .sha)" = "$SOURCE_SHA"
+          fi
           for asset in "$app" "$sources"; do
             if ! gh release view "$RELEASE_TAG" --json assets --jq '.assets[].name' | grep -Fxq "$asset"; then
               gh release upload "$RELEASE_TAG" "$asset"
