@@ -7,14 +7,15 @@
   const setting = (name, fallback) => Number.isFinite(renderConfig[name]) ? renderConfig[name] : fallback;
   document.documentElement.style.setProperty("--metric-scale", setting("metric_scale", 1));
   // The config stores widths in pixels at the 1080px short-edge reference.
+  // The legacy portrait profile width controls the left column of the overlay.
   document.documentElement.style.setProperty(
-    "--portrait-profile-width", `${setting("portrait_profile_width", 520) / 10}rem`
+    "--portrait-left-width", `${setting("portrait_profile_width", 520) / 10}rem`
   );
   document.documentElement.style.setProperty(
     "--landscape-title-width", `${setting("landscape_title_width", 460) / 10}rem`
   );
   const TERRAIN_SIZE = 256;
-  const TERRAIN_MAX_LEVEL = 14;
+  const TERRAIN_MAX_LEVEL = setting("terrain_max_level", 14);
   const TERRAIN_EXAGGERATION = setting("terrain_exaggeration", 1.35);
   const INTRO_RATIO = setting("intro_ratio", 0.07);
   const OUTRO_RATIO = setting("outro_ratio", 0.07);
@@ -23,14 +24,29 @@
   const CAMERA_PITCH_DEG = setting("camera_pitch_deg", -57);
   const CAMERA_RANGE_M = setting("camera_range_m", 9500);
   const AUTO_CAMERA_RANGE = renderConfig.auto_camera_range !== false;
+  const CAMERA_FOLLOW_SCALE = Cesium.Math.clamp(setting("camera_follow_scale", 1), 0.5, 1.5);
+  const CAMERA_CLOSE_AMOUNT = AUTO_CAMERA_RANGE && Number.isFinite(renderConfig.camera_close_pitch_deg)
+    ? Cesium.Math.clamp((1 - CAMERA_FOLLOW_SCALE) * 2, 0, 1)
+    : 0;
+  const CAMERA_FOLLOW_PITCH_DEG = Cesium.Math.lerp(
+    CAMERA_PITCH_DEG, setting("camera_close_pitch_deg", CAMERA_PITCH_DEG), CAMERA_CLOSE_AMOUNT
+  );
+  const TERRAIN_CLEARANCE_M = 75;
+  const ROUTE_HEIGHT_OFFSET_M = 60;
   const CAMERA_MIN_RANGE_M = setting("camera_min_range_m", window.innerHeight > window.innerWidth ? 3000 : 2200);
+  const CAMERA_FOLLOW_MIN_RANGE_M = setting("camera_follow_min_range_m", setting("camera_min_range_m", 500))
+    * (1 - 0.5 * CAMERA_CLOSE_AMOUNT);
   const CAMERA_MAX_RANGE_M = setting("camera_max_range_m", 120000);
   const CAMERA_FIT_HORIZONTAL = setting("camera_fit_horizontal", window.innerHeight > window.innerWidth ? 0.78 : 0.74);
   const CAMERA_FIT_VERTICAL = setting("camera_fit_vertical", window.innerHeight > window.innerWidth ? 0.62 : 0.74);
   const CAMERA_FIT_PADDING = setting("camera_fit_padding", 1.10);
   const CAMERA_SCREEN_Y = setting("camera_screen_y", window.innerHeight > window.innerWidth ? 0.08 : 0.14);
-  const CAMERA_LOOK_AHEAD_M = setting("camera_look_ahead_m", 500);
+  const CAMERA_LOOK_AHEAD_M = setting("camera_look_ahead_m", 500) * (1 - 0.8 * CAMERA_CLOSE_AMOUNT);
   const CAMERA_TARGET_LEAD = setting("camera_target_lead", 0.65);
+  const CAMERA_SMOOTHING_SECONDS = Math.max(0, setting("camera_smoothing_seconds", 6));
+  const CAMERA_SMOOTHING_SAMPLES = Math.max(1, Math.round(setting("camera_smoothing_samples", 9)));
+  const CAMERA_OUTLIER_METERS = Math.max(0, setting("camera_outlier_meters", 180));
+  const CAMERA_TRANSITION_SECONDS = Math.max(0, setting("camera_transition_seconds", 1.6));
   const ORBIT_START_DEG = setting("orbit_start_deg", 18);
   const ORBIT_DEGREES = setting("orbit_degrees", 70);
   const terrainCanvas = document.createElement("canvas");
@@ -113,23 +129,107 @@
     if (!response.ok) throw new Error(`轨迹载入失败：HTTP ${response.status}`);
     return response.json();
   });
-  const { metadata, points, metrics = [] } = payload;
-  const imageryMargin = setting("imagery_margin_deg", 0.15);
-  viewer.imageryLayers.addImageryProvider(new Cesium.UrlTemplateImageryProvider({
-    url: "/imagery/{z}/{x}/{y}.jpg",
-    minimumLevel: 8,
-    maximumLevel: 14,
-    rectangle: Cesium.Rectangle.fromDegrees(
-      metadata.bounds[0] - imageryMargin,
-      metadata.bounds[1] - imageryMargin,
-      metadata.bounds[2] + imageryMargin,
-      metadata.bounds[3] + imageryMargin
-    ),
-    credit: "Imagery © Esri",
-  }));
+  const { metadata, points, metrics = [], waypoints = [] } = payload;
+  const savedHighestPoint = payload.highest_point;
+  const highestPoint = Number.isFinite(savedHighestPoint?.[3])
+    ? savedHighestPoint
+    : points.find((point) => savedHighestPoint && point.slice(0, 3).every(
+      (value, index) => value === savedHighestPoint[index]
+    )) ?? points.reduce((highest, point) => point[2] > highest[2] ? point : highest);
+  const imageryMinLevel = 8;
+  const imageryMaxLevel = setting("imagery_max_level", 14);
+  if (imageryMaxLevel >= imageryMinLevel) {
+    const imageryMargin = setting("imagery_margin_deg", 0.15);
+    viewer.imageryLayers.addImageryProvider(new Cesium.UrlTemplateImageryProvider({
+      url: "/imagery/{z}/{x}/{y}.jpg",
+      minimumLevel: imageryMinLevel,
+      maximumLevel: imageryMaxLevel,
+      rectangle: Cesium.Rectangle.fromDegrees(
+        metadata.bounds[0] - imageryMargin,
+        metadata.bounds[1] - imageryMargin,
+        metadata.bounds[2] + imageryMargin,
+        metadata.bounds[3] + imageryMargin
+      ),
+      credit: "Imagery © Esri",
+    }));
+  }
   const positions = points.map((point) => Cesium.Cartesian3.fromDegrees(
-    point[0], point[1], point[2] * TERRAIN_EXAGGERATION + 60
+    point[0], point[1], point[2] * TERRAIN_EXAGGERATION + ROUTE_HEIGHT_OFFSET_M
   ));
+  const waypointScale = Math.max(0.75, Math.min(window.innerWidth, window.innerHeight) / 1080);
+  const highestPointPosition = pointPosition(highestPoint);
+  const flagCanvas = document.createElement("canvas");
+  flagCanvas.width = 56;
+  flagCanvas.height = 72;
+  const flagContext = flagCanvas.getContext("2d");
+  flagContext.lineCap = "round";
+  flagContext.strokeStyle = "rgba(255,255,255,.96)";
+  flagContext.lineWidth = 4;
+  flagContext.beginPath();
+  flagContext.moveTo(13, 5);
+  flagContext.lineTo(13, 67);
+  flagContext.stroke();
+  flagContext.fillStyle = "#f04444";
+  flagContext.strokeStyle = "#8c1717";
+  flagContext.lineJoin = "round";
+  flagContext.lineWidth = 2;
+  flagContext.beginPath();
+  flagContext.moveTo(14, 7);
+  flagContext.lineTo(49, 18);
+  flagContext.lineTo(14, 31);
+  flagContext.closePath();
+  flagContext.fill();
+  flagContext.stroke();
+  const summitMarker = viewer.entities.add({
+    show: false,
+    position: highestPointPosition,
+    billboard: {
+      image: flagCanvas,
+      width: 28 * waypointScale,
+      height: 36 * waypointScale,
+      verticalOrigin: Cesium.VerticalOrigin.BOTTOM,
+      disableDepthTestDistance: Number.POSITIVE_INFINITY,
+    },
+    label: {
+      text: `${Math.round(highestPoint[2])} m`,
+      font: `700 ${Math.round(21 * waypointScale)}px sans-serif`,
+      horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+      verticalOrigin: Cesium.VerticalOrigin.CENTER,
+      pixelOffset: new Cesium.Cartesian2(17 * waypointScale, -25 * waypointScale),
+      showBackground: true,
+      backgroundColor: Cesium.Color.fromCssColorString("rgba(92,12,12,.9)"),
+      backgroundPadding: new Cesium.Cartesian2(8 * waypointScale, 5 * waypointScale),
+      fillColor: Cesium.Color.WHITE,
+      disableDepthTestDistance: Number.POSITIVE_INFINITY,
+    },
+  });
+  for (const { lon, lat, label } of waypoints) {
+    const markerStyle = {
+      heightReference: Cesium.HeightReference.CLAMP_TO_TERRAIN,
+      disableDepthTestDistance: Number.POSITIVE_INFINITY,
+    };
+    viewer.entities.add({
+      position: Cesium.Cartesian3.fromDegrees(lon, lat),
+      point: {
+        ...markerStyle,
+        pixelSize: 10 * waypointScale,
+        color: Cesium.Color.fromCssColorString("#ffd43b"),
+        outlineColor: Cesium.Color.fromCssColorString("#071117"),
+        outlineWidth: 2 * waypointScale,
+      },
+      label: {
+        ...markerStyle,
+        text: label,
+        font: `600 ${Math.round(21 * waypointScale)}px sans-serif`,
+        horizontalOrigin: Cesium.HorizontalOrigin.LEFT,
+        verticalOrigin: Cesium.VerticalOrigin.CENTER,
+        pixelOffset: new Cesium.Cartesian2(16 * waypointScale, 0),
+        showBackground: true,
+        backgroundColor: Cesium.Color.fromCssColorString("rgba(3,14,19,.88)"),
+        backgroundPadding: new Cesium.Cartesian2(8 * waypointScale, 5 * waypointScale),
+      },
+    });
+  }
   const routeCanvas = $("routeOverlay");
   routeCanvas.width = routeCanvas.clientWidth;
   routeCanvas.height = routeCanvas.clientHeight;
@@ -146,8 +246,6 @@
   });
 
   $("activityName").textContent = metadata.name;
-  $("persistentActivityName").textContent = metadata.name;
-  $("persistentSource").textContent = metadata.source;
   const startDate = new Date(metadata.start);
   $("activityDate").textContent = startDate.toLocaleDateString("zh-CN", {
     year: "numeric", month: "long", day: "numeric", timeZone: "Asia/Shanghai"
@@ -326,7 +424,7 @@
 
   function pointPosition(point) {
     return Cesium.Cartesian3.fromDegrees(
-      point[0], point[1], point[2] * TERRAIN_EXAGGERATION + 60
+      point[0], point[1], point[2] * TERRAIN_EXAGGERATION + ROUTE_HEIGHT_OFFSET_M
     );
   }
 
@@ -355,7 +453,68 @@
     return pointPosition(interpolatePoint(lower, upper, fraction));
   }
 
-  const trackBounds = Cesium.BoundingSphere.fromPoints(positions);
+  function median(values) {
+    const sorted = [...values].sort((a, b) => a - b);
+    const middle = Math.floor(sorted.length / 2);
+    return sorted.length % 2
+      ? sorted[middle]
+      : (sorted[middle - 1] + sorted[middle]) / 2;
+  }
+
+  function rawCameraTargetAtTime(seconds) {
+    const sample = trackSampleAtTime(Cesium.Math.clamp(seconds, 0, metadata.duration_seconds));
+    const forwardPosition = positionAtDistance(sample.point[4] + CAMERA_LOOK_AHEAD_M);
+    return Cesium.Cartesian3.lerp(
+      sample.position,
+      forwardPosition,
+      CAMERA_TARGET_LEAD,
+      new Cesium.Cartesian3()
+    );
+  }
+
+  // Camera-only stabilization: sample a symmetric time window, reject targets
+  // far from its robust center, then average the survivors with center-heavy
+  // weights. The runner and source track stay untouched for timing and metrics.
+  function stabilizedCameraTarget(seconds) {
+    if (CAMERA_SMOOTHING_SECONDS <= 0 || CAMERA_SMOOTHING_SAMPLES <= 1) {
+      return rawCameraTargetAtTime(seconds);
+    }
+    const sampleCount = CAMERA_SMOOTHING_SAMPLES % 2
+      ? CAMERA_SMOOTHING_SAMPLES
+      : CAMERA_SMOOTHING_SAMPLES + 1;
+    const halfCount = Math.floor(sampleCount / 2);
+    const candidates = [];
+    for (let offset = -halfCount; offset <= halfCount; offset += 1) {
+      const fraction = halfCount > 0 ? offset / halfCount : 0;
+      candidates.push({
+        position: rawCameraTargetAtTime(seconds + fraction * CAMERA_SMOOTHING_SECONDS / 2),
+        weight: 1 + halfCount - Math.abs(offset),
+      });
+    }
+    const robustCenter = new Cesium.Cartesian3(
+      median(candidates.map(({ position }) => position.x)),
+      median(candidates.map(({ position }) => position.y)),
+      median(candidates.map(({ position }) => position.z))
+    );
+    const distances = candidates.map(({ position }) => Cesium.Cartesian3.distance(position, robustCenter));
+    const medianDistance = median(distances);
+    const rejectionDistance = Math.max(CAMERA_OUTLIER_METERS, medianDistance * 3);
+    const result = new Cesium.Cartesian3();
+    let totalWeight = 0;
+    candidates.forEach((candidate, index) => {
+      if (distances[index] > rejectionDistance) return;
+      const weightedPosition = Cesium.Cartesian3.multiplyByScalar(
+        candidate.position, candidate.weight, new Cesium.Cartesian3()
+      );
+      Cesium.Cartesian3.add(result, weightedPosition, result);
+      totalWeight += candidate.weight;
+    });
+    return totalWeight > 0
+      ? Cesium.Cartesian3.divideByScalar(result, totalWeight, result)
+      : robustCenter;
+  }
+
+  const trackBounds = Cesium.BoundingSphere.fromPoints([...positions, highestPointPosition]);
   const center = Cesium.Cartesian3.clone(trackBounds.center);
   const diagonal = new Cesium.EllipsoidGeodesic(
     Cesium.Cartographic.fromDegrees(metadata.bounds[0], metadata.bounds[1]),
@@ -366,9 +525,15 @@
   // the configured fraction of the viewport. Unlike a fixed range or a simple
   // geographic diagonal, this accounts for output aspect ratio, camera heading,
   // pitch, elevation, and the fact that the follow camera is not at track center.
-  function rangeForTarget(target, heading, pitch, lastIndex, currentPosition) {
+  function rangeForTarget(target, heading, pitch, {
+    lastIndex = positions.length - 1,
+    currentPosition = null,
+    rangeScale = 1,
+    minRange = CAMERA_MIN_RANGE_M,
+    followDistance = null,
+  }) {
     viewer.camera.lookAt(target, new Cesium.HeadingPitchRange(
-      heading, pitch, Math.max(1000, CAMERA_MIN_RANGE_M)
+      heading, pitch, Math.max(1000, minRange)
     ));
     const frustum = viewer.camera.frustum;
     const tanHalfVertical = Math.tan(frustum.fovy * 0.5);
@@ -379,34 +544,44 @@
     const right = viewer.camera.rightWC;
     const up = viewer.camera.upWC;
     const offset = new Cesium.Cartesian3();
-    let requiredRange = 0;
-
-    const include = (position) => {
+    const rangeForPosition = (position) => {
       Cesium.Cartesian3.subtract(position, target, offset);
       const forward = Cesium.Cartesian3.dot(offset, direction);
       const horizontal = Math.abs(Cesium.Cartesian3.dot(offset, right));
       const vertical = Math.abs(Cesium.Cartesian3.dot(offset, up));
-      requiredRange = Math.max(
-        requiredRange,
+      return Math.max(
         horizontal / horizontalLimit - forward,
         vertical / verticalLimit - forward
       );
     };
+    const currentRange = currentPosition ? Math.max(0, rangeForPosition(currentPosition)) : 0;
+    let requiredRange = currentRange;
     const end = Math.min(lastIndex, positions.length - 1);
-    for (let index = 0; index <= end; index += 1) include(positions[index]);
-    if (currentPosition) include(currentPosition);
+    // Gradually exclude distant history as the follow camera moves closer.
+    const closeAmount = followDistance === null ? 0 : CAMERA_CLOSE_AMOUNT;
+    const first = closeAmount === 1 ? trackIndexAtDistance(followDistance - 320) : 0;
+    for (let index = first; index <= end; index += 1) {
+      const fade = closeAmount * smootherStep((followDistance - points[index][4] - 140) / 180);
+      requiredRange = Math.max(requiredRange, rangeForPosition(positions[index]) * (1 - fade));
+    }
 
+    const fittedRange = Cesium.Math.clamp(
+      requiredRange * CAMERA_FIT_PADDING,
+      minRange,
+      CAMERA_MAX_RANGE_M
+    );
+    // A closer shot may crop older route points. Keep room for the runner.
     return Cesium.Math.clamp(
-      Math.max(0, requiredRange) * CAMERA_FIT_PADDING,
-      CAMERA_MIN_RANGE_M,
+      Math.max(fittedRange * rangeScale, currentRange * CAMERA_FIT_PADDING),
+      minRange,
       CAMERA_MAX_RANGE_M
     );
   }
 
-  function fittedCameraView(target, heading, pitch, lastIndex = positions.length - 1, currentPosition = null) {
+  function fittedCameraView(target, heading, pitch, options = {}) {
     const originalTarget = Cesium.Cartesian3.clone(target);
     let adjustedTarget = Cesium.Cartesian3.clone(target);
-    const range = rangeForTarget(adjustedTarget, heading, pitch, lastIndex, currentPosition);
+    const range = rangeForTarget(adjustedTarget, heading, pitch, options);
     // Move the aim point upward in camera space, which composes the route lower
     // in the frame and keeps it clear of the two landscape information cards.
     if (CAMERA_SCREEN_Y !== 0) {
@@ -445,7 +620,7 @@
   function setOverview(progress = 1) {
     const startScale = setting("overview_start_scale", 1.16);
     const endScale = setting("overview_end_scale", 1.0);
-    const range = overviewRange * Cesium.Math.lerp(startScale, endScale, progress);
+    const range = overviewRange * Cesium.Math.lerp(startScale, endScale, smootherStep(progress));
     viewer.camera.lookAt(AUTO_CAMERA_RANGE ? overviewView.target : center, new Cesium.HeadingPitchRange(
       overviewHeading,
       overviewPitch,
@@ -454,7 +629,82 @@
     return range;
   }
 
-  function setFinalOverview(progress) {
+  function smootherStep(value) {
+    const p = Cesium.Math.clamp(value, 0, 1);
+    return p * p * p * (p * (p * 6 - 15) + 10);
+  }
+
+  function applyCameraView(view) {
+    viewer.camera.lookAt(view.target, new Cesium.HeadingPitchRange(
+      view.heading, view.pitch, view.range
+    ));
+  }
+
+  async function keepCameraAboveTerrain(view) {
+    const eye = Cesium.Cartographic.clone(viewer.camera.positionCartographic);
+    eye.height = undefined;
+    await Cesium.sampleTerrain(terrainProvider, TERRAIN_MAX_LEVEL, [eye]);
+    if (!Number.isFinite(eye.height)) return { range: view.range };
+    const terrainHeight = eye.height * TERRAIN_EXAGGERATION;
+    const lift = terrainHeight + TERRAIN_CLEARANCE_M - viewer.camera.positionCartographic.height;
+    if (lift <= 0) {
+      return { range: view.range, clearance: viewer.camera.positionCartographic.height - terrainHeight };
+    }
+    // Raise the camera at the same horizontal offset and keep it aimed at the route.
+    const horizontal = view.range * Math.cos(view.pitch);
+    const vertical = -view.range * Math.sin(view.pitch) + lift;
+    const raisedView = {
+      ...view,
+      pitch: -Math.atan2(vertical, horizontal),
+      range: Math.hypot(horizontal, vertical),
+    };
+    applyCameraView(raisedView);
+    return { range: raisedView.range, clearance: viewer.camera.positionCartographic.height - terrainHeight };
+  }
+
+  function followCameraView(sample, elapsed, trackProgress) {
+    let target = stabilizedCameraTarget(elapsed);
+    if (CAMERA_CLOSE_AMOUNT > 0) {
+      const aim = Cesium.Cartographic.fromCartesian(target);
+      aim.height -= ROUTE_HEIGHT_OFFSET_M * CAMERA_CLOSE_AMOUNT;
+      target = Cesium.Cartographic.toCartesian(aim);
+    }
+    const heading = cameraHeadingAt(trackProgress);
+    const pitch = Cesium.Math.toRadians(CAMERA_FOLLOW_PITCH_DEG);
+    const fittedView = AUTO_CAMERA_RANGE
+      ? fittedCameraView(target, heading, pitch, {
+        lastIndex: sample.lowerIndex,
+        currentPosition: sample.position,
+        rangeScale: CAMERA_FOLLOW_SCALE,
+        minRange: CAMERA_FOLLOW_MIN_RANGE_M,
+        followDistance: sample.point[4],
+      })
+      : null;
+    return {
+      target: AUTO_CAMERA_RANGE ? fittedView.target : target,
+      heading,
+      pitch,
+      range: AUTO_CAMERA_RANGE ? fittedView.range : CAMERA_RANGE_M,
+    };
+  }
+
+  function interpolateCameraView(from, to, progress) {
+    const eased = smootherStep(progress);
+    return {
+      target: Cesium.Cartesian3.lerp(
+        from.target,
+        to.target,
+        eased,
+        new Cesium.Cartesian3()
+      ),
+      heading: Cesium.Math.lerp(from.heading, to.heading, eased),
+      pitch: Cesium.Math.lerp(from.pitch, to.pitch, eased),
+      range: Cesium.Math.lerp(from.range, to.range, eased),
+    };
+  }
+
+  let finalFollowView;
+  function finalOverviewCameraView(progress, sample, elapsed) {
     const value = Cesium.Math.clamp(progress, 0, 1);
     const eased = value * value * (3 - 2 * value);
     const finalPosition = positions[positions.length - 1];
@@ -462,12 +712,16 @@
     const heading = ORBIT_START_DEG + ORBIT_DEGREES
       + eased * setting("final_orbit_degrees", 180);
     const pitch = Cesium.Math.lerp(
-      CAMERA_PITCH_DEG, setting("final_pitch_deg", -72), eased
+      CAMERA_FOLLOW_PITCH_DEG, setting("final_pitch_deg", -72), eased
     );
     const headingRadians = Cesium.Math.toRadians(heading);
     const pitchRadians = Cesium.Math.toRadians(pitch);
     const fittedView = AUTO_CAMERA_RANGE
-      ? fittedCameraView(target, headingRadians, pitchRadians)
+      ? fittedCameraView(target, headingRadians, pitchRadians, {
+        currentPosition: finalPosition,
+        rangeScale: Cesium.Math.lerp(CAMERA_FOLLOW_SCALE, 1, eased),
+        minRange: Cesium.Math.lerp(CAMERA_FOLLOW_MIN_RANGE_M, CAMERA_MIN_RANGE_M, eased),
+      })
       : null;
     const range = AUTO_CAMERA_RANGE
       ? fittedView.range
@@ -476,10 +730,17 @@
         overviewRange * setting("final_range_scale", 1.18),
         eased
       );
-    viewer.camera.lookAt(AUTO_CAMERA_RANGE ? fittedView.target : target, new Cesium.HeadingPitchRange(
-      headingRadians, pitchRadians, range
-    ));
-    return range;
+    const view = {
+      target: AUTO_CAMERA_RANGE ? fittedView.target : target,
+      heading: headingRadians,
+      pitch: pitchRadians,
+      range,
+    };
+    if (CAMERA_CLOSE_AMOUNT > 0 && value < 0.4) {
+      finalFollowView ??= followCameraView(sample, elapsed, 1);
+      return interpolateCameraView(finalFollowView, view, value / 0.4);
+    }
+    return view;
   }
 
   function updateOutro(frameNumber, totalFrames) {
@@ -534,10 +795,11 @@
   // Called by render_video.py. It is deterministic: frame N always produces the same image.
   window.renderFrame = async (frameNumber, totalFrames) => {
     const videoProgress = totalFrames <= 1 ? 1 : frameNumber / (totalFrames - 1);
+    const isIntro = videoProgress < INTRO_RATIO;
     let trackProgress;
     const trackEnd = 1 - OUTRO_RATIO;
     const trackDuration = Math.max(0.001, trackEnd - INTRO_RATIO);
-    if (videoProgress < INTRO_RATIO) trackProgress = 0;
+    if (isIntro) trackProgress = 0;
     else if (videoProgress > trackEnd) trackProgress = 1;
     else trackProgress = (videoProgress - INTRO_RATIO) / trackDuration;
     trackProgress = Cesium.Math.clamp(trackProgress, 0, 1);
@@ -545,30 +807,48 @@
     const sample = trackSampleAtTime(elapsed);
     const liveMetric = metricSampleAtTime(elapsed);
     runner.position = sample.position;
+    summitMarker.show = !isIntro && elapsed >= highestPoint[3];
 
+    let cameraView;
     let cameraRange;
-    if (videoProgress < INTRO_RATIO) {
+    let terrainClearance;
+    if (isIntro) {
       cameraRange = setOverview(videoProgress / INTRO_RATIO);
     } else if (videoProgress > trackEnd) {
-      cameraRange = setFinalOverview((videoProgress - trackEnd) / Math.max(0.001, OUTRO_RATIO));
+      cameraView = finalOverviewCameraView(
+        (videoProgress - trackEnd) / Math.max(0.001, OUTRO_RATIO), sample, elapsed
+      );
     } else {
-      const forwardPosition = positionAtDistance(sample.point[4] + CAMERA_LOOK_AHEAD_M);
-      const target = Cesium.Cartesian3.lerp(sample.position, forwardPosition, CAMERA_TARGET_LEAD, new Cesium.Cartesian3());
-      const heading = cameraHeadingAt(trackProgress);
-      const pitch = Cesium.Math.toRadians(CAMERA_PITCH_DEG);
-      const fittedView = AUTO_CAMERA_RANGE
-        ? fittedCameraView(target, heading, pitch, sample.lowerIndex, sample.position)
-        : null;
-      cameraRange = AUTO_CAMERA_RANGE ? fittedView.range : CAMERA_RANGE_M;
-      viewer.camera.lookAt(AUTO_CAMERA_RANGE ? fittedView.target : target, new Cesium.HeadingPitchRange(
-        heading,
-        pitch,
-        cameraRange
-      ));
+      const followView = followCameraView(sample, elapsed, trackProgress);
+      const transitionRatio = totalFrames > 1
+        ? CAMERA_TRANSITION_SECONDS * RENDER_FPS / (totalFrames - 1)
+        : 0;
+      const transitionProgress = transitionRatio > 0
+        ? (videoProgress - INTRO_RATIO) / transitionRatio
+        : 1;
+      cameraView = transitionProgress < 1
+        ? interpolateCameraView({
+          target: AUTO_CAMERA_RANGE ? overviewView.target : center,
+          heading: overviewHeading,
+          pitch: overviewPitch,
+          range: overviewRange * (AUTO_CAMERA_RANGE ? 1 : setting("overview_distance_scale", 1.12)),
+        }, followView, transitionProgress)
+        : followView;
+    }
+    if (cameraView) {
+      applyCameraView(cameraView);
+      cameraRange = cameraView.range;
+      if (CAMERA_CLOSE_AMOUNT > 0) {
+        const adjusted = await keepCameraAboveTerrain(cameraView);
+        cameraRange = adjusted.range;
+        terrainClearance = adjusted.clearance;
+      }
     }
     window.__CAMERA_FIT__ = {
       auto: AUTO_CAMERA_RANGE,
       range: cameraRange,
+      pitchDegrees: Cesium.Math.toDegrees(viewer.camera.pitch),
+      terrainClearance,
       overviewRange,
       trackRadius: trackBounds.radius,
     };
@@ -581,9 +861,7 @@
     $("heartRate").textContent = Number.isFinite(liveMetric.heartRate) ? Math.round(liveMetric.heartRate) : "--";
     $("pace").textContent = formatPace(liveMetric.speed);
     $("progressBar").style.width = `${trackProgress * 100}%`;
-    $("titleCard").style.opacity = videoProgress < INTRO_RATIO ? "1" : "0";
-    $("elevationPanel").style.opacity = videoProgress < INTRO_RATIO ? "0" : "1";
-    $("liveMetrics").style.opacity = videoProgress < INTRO_RATIO ? "0" : "1";
+    $("liveMetrics").style.opacity = isIntro ? "0" : "1";
     updateOutro(frameNumber, totalFrames);
     drawElevationProfile(distanceProgress, sample.point);
     await settleTerrain(1);

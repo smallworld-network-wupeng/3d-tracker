@@ -6,7 +6,7 @@ from dataclasses import replace
 from datetime import timedelta
 
 from PySide6.QtCore import QSignalBlocker, QSize, QTimer, Qt
-from PySide6.QtGui import QColor, QIcon, QImage, QPalette, QPixmap
+from PySide6.QtGui import QIcon, QImage, QPixmap
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout, QHBoxLayout,
     QHeaderView, QInputDialog, QLabel, QLineEdit, QMessageBox, QPushButton, QSplitter,
@@ -28,13 +28,14 @@ def pixmap(image):
 
 class PhotoEditorDialog(QDialog):
     def __init__(self, directory, files, saved, activity, video_groups, seconds, bounds,
-                 parent=None, *, language="zh"):
+                 parent=None, *, language="zh", render=None):
         super().__init__(parent)
         self.language = language
         self.directory = directory
         self.activity = activity
         self.video_groups = video_groups
         self.seconds = seconds
+        self.render = render or {"intro_ratio": INTRO_RATIO, "outro_ratio": OUTRO_RATIO, "fps": DEFAULT_FPS}
         scale = min(440 / bounds[0], 390 / bounds[1])
         self.preview_size = tuple(max(2, round(value * scale)) for value in bounds)
         previous = {event.file: event for event in saved}
@@ -107,16 +108,10 @@ class PhotoEditorDialog(QDialog):
         side = QVBoxLayout(panel)
         self.preview = QLabel(alignment=Qt.AlignCenter)
         self.preview.setMinimumSize(*self.preview_size)
-        self.preview.setStyleSheet("background: #191e22; color: white;")
+        self.preview.setObjectName("mediaPreview")
         side.addWidget(self.preview, 1)
         form = QFormLayout()
         self.place_at_end = QCheckBox(self.t("接在最后一个影片片段后", "After Last Video Clip"))
-        # Fusion draws the indicator from the palette even on a light-styled dialog.
-        checkbox_palette = self.place_at_end.palette()
-        checkbox_palette.setColor(QPalette.Base, QColor("#ffffff"))
-        checkbox_palette.setColor(QPalette.Window, QColor("#f4f5f4"))
-        checkbox_palette.setColor(QPalette.Text, QColor("#20262d"))
-        self.place_at_end.setPalette(checkbox_palette)
         self.place_at_end.setToolTip(self.t(
             "照片紧接在最后播放的已选影片片段后，显示结束后继续轨迹。",
             "Show the photo immediately after the last selected video clip plays, then resume the route.",
@@ -201,6 +196,7 @@ class PhotoEditorDialog(QDialog):
         )
 
     def _refresh(self):
+        fps = self.render["fps"]
         rows = [(event, self._timestamp(event)) for event in self.events]
         photos = [
             {
@@ -216,13 +212,13 @@ class PhotoEditorDialog(QDialog):
         if self.activity and photos:
             plan = plan_media_events(
                 self.video_groups, photos, *self.activity, self.seconds,
-                {"intro_ratio": INTRO_RATIO, "outro_ratio": OUTRO_RATIO}, DEFAULT_FPS,
+                self.render, fps,
             )
             inserted = 0.0
             for event, items in plan:
                 if event["type"] == "photo":
                     output_times[event["file"]] = event["base_time"] + inserted
-                    inserted += round(items[0]["duration"] * DEFAULT_FPS) / DEFAULT_FPS
+                    inserted += round(items[0]["duration"] * fps) / fps
                 else:
                     inserted += sum(item["duration"] for item in items)
         with QSignalBlocker(self.table):
@@ -257,7 +253,7 @@ class PhotoEditorDialog(QDialog):
                 self.table.item(row, 4).setText(format_timecode(position) if position is not None else "—")
         selected = sum(event.enabled for event in self.events)
         skipped = selected - len(photos)
-        duration = sum(round(photo["duration"] * DEFAULT_FPS) / DEFAULT_FPS for photo in photos)
+        duration = sum(round(photo["duration"] * fps) / fps for photo in photos)
         self.summary.setText(self.t(
             f"已勾选 {selected} 张 · 可加入 {len(photos)} 张 · 增加 {duration:g} 秒",
             f"{selected} checked · {len(photos)} ready · adds {duration:g} sec",

@@ -46,7 +46,8 @@ codesign --verify --deep --strict "$app"
 codesign --verify --deep --strict "$app/Contents/Resources/chromium/Chromium.app"
 
 mkdir -p release/github
-archive="$project_dir/release/github/3D-Tracker-0.1.0-macOS-arm64.zip"
+version=$(node -p 'require("./package.json").version')
+archive="$project_dir/release/github/3D-Tracker-$version-macOS-arm64.zip"
 ditto -c -k --sequesterRsrc --keepParent "$app" "$stage/app.zip"
 mv -f "$stage/app.zip" "$archive"
 

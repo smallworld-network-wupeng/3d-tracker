@@ -53,16 +53,25 @@ def main() -> None:
     add_options(render_command, track, {
         "sample_seconds": "--sample-seconds", "simplify_meters": "--simplify-meters",
     })
+    if track.get("gcj02_to_wgs84"):
+        render_command.append("--gcj02-to-wgs84")
     add_options(render_command, render, {
         "seconds": "--seconds", "fps": "--fps", "width": "--width", "height": "--height",
         "terrain_max_level": "--terrain-max-level", "terrain_exaggeration": "--terrain-exaggeration",
         "imagery_max_level": "--imagery-max-level", "imagery_margin_deg": "--imagery-margin-deg",
         "intro_ratio": "--intro-ratio", "outro_ratio": "--outro-ratio",
         "camera_pitch_deg": "--camera-pitch-deg", "camera_range_m": "--camera-range-m",
+        "camera_close_pitch_deg": "--camera-close-pitch-deg",
+        "camera_follow_scale": "--camera-follow-scale",
+        "camera_follow_min_range_m": "--camera-follow-min-range-m",
         "camera_min_range_m": "--camera-min-range-m", "camera_max_range_m": "--camera-max-range-m",
         "camera_fit_horizontal": "--camera-fit-horizontal", "camera_fit_vertical": "--camera-fit-vertical",
         "camera_fit_padding": "--camera-fit-padding", "camera_screen_y": "--camera-screen-y",
         "camera_look_ahead_m": "--camera-look-ahead-m", "camera_target_lead": "--camera-target-lead",
+        "camera_smoothing_seconds": "--camera-smoothing-seconds",
+        "camera_smoothing_samples": "--camera-smoothing-samples",
+        "camera_outlier_meters": "--camera-outlier-meters",
+        "camera_transition_seconds": "--camera-transition-seconds",
         "orbit_start_deg": "--orbit-start-deg", "orbit_degrees": "--orbit-degrees",
         "overview_heading_deg": "--overview-heading-deg", "overview_pitch_deg": "--overview-pitch-deg",
         "overview_min_range_m": "--overview-min-range-m", "overview_range_scale": "--overview-range-scale",

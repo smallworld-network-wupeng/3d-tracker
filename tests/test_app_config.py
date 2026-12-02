@@ -124,14 +124,53 @@ class AppConfigTests(unittest.TestCase):
             self.assertEqual(config["render"]["width"], 1080)
             self.assertEqual(config["render"]["height"], 1920)
             self.assertEqual(config["render"]["camera_range_m"], 11500.0)
+            self.assertEqual(config["render"]["camera_pitch_deg"], -42.0)
+            self.assertEqual(config["render"]["camera_close_pitch_deg"], -23.0)
             self.assertTrue(config["render"]["auto_camera_range"])
+            self.assertEqual(config["render"]["camera_follow_scale"], 1.0)
+            self.assertEqual(config["render"]["camera_follow_min_range_m"], 500.0)
             self.assertEqual(config["render"]["camera_min_range_m"], 3000.0)
             self.assertEqual(config["render"]["camera_fit_vertical"], 0.62)
             self.assertEqual(config["render"]["camera_screen_y"], 0.08)
+            self.assertEqual(config["render"]["camera_smoothing_seconds"], 6.0)
+            self.assertEqual(config["render"]["camera_smoothing_samples"], 300)
+            self.assertEqual(config["render"]["camera_outlier_meters"], 180.0)
+            self.assertEqual(config["render"]["camera_transition_seconds"], 1.6)
             self.assertEqual(config["media"]["popup_width"], 972)
             self.assertEqual(config["media"]["popup_height"], 1104)
             self.assertFalse(config["media"]["enabled"])
             self.assertEqual(Path(config["render"]["output"]), output)
+
+    def test_build_config_accepts_gpx_track(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            track = root / "activity.gpx"
+            track.touch()
+            config, _ = build_project_config(
+                track_file=track,
+                activity_name="GPX activity",
+                orientation="landscape",
+                quality="720p",
+                seconds=30,
+                output_directory=root / "output",
+            )
+            self.assertEqual(config["track"]["file"], str(track.resolve()))
+
+    def test_build_config_enables_gcj02_coordinate_correction(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            track = root / "activity.gpx"
+            track.touch()
+            config, _ = build_project_config(
+                track_file=track,
+                activity_name="Mainland route",
+                orientation="landscape",
+                quality="720p",
+                seconds=30,
+                output_directory=root / "output",
+                gcj02_to_wgs84=True,
+            )
+            self.assertTrue(config["track"]["gcj02_to_wgs84"])
 
     def test_project_config_is_utf8_json(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -166,9 +205,11 @@ class AppConfigTests(unittest.TestCase):
                 }],
                 music_file=music,
                 music_start_offset_seconds=3.5,
+                gcj02_to_wgs84=True,
             )
             self.assertEqual(document["track"]["file"], "assets/activity.fit")
             self.assertEqual(document["video"]["directory"], "assets/video")
+            self.assertTrue(document["track"]["gcj02_to_wgs84"])
             write_editor_project(project_path, document)
             loaded = read_editor_project(project_path)
             self.assertEqual(loaded["track"]["file"], str(track.resolve()))
@@ -178,6 +219,10 @@ class AppConfigTests(unittest.TestCase):
             self.assertEqual(loaded["photos"]["events"][0]["file"], "summit.jpg")
             self.assertEqual(loaded["photos"]["events"][0]["placement"], "end")
             self.assertEqual(loaded["music"]["start_offset_seconds"], 3.5)
+            self.assertTrue(loaded["track"]["gcj02_to_wgs84"])
+            del document["movie"]["camera_height_percent"]
+            write_editor_project(project_path, document)
+            self.assertEqual(read_editor_project(project_path)["movie"]["camera_height_percent"], 100)
 
     def test_build_config_uses_music_start_offset(self):
         with tempfile.TemporaryDirectory() as temporary:

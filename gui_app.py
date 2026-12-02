@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import re
+import math
 import shutil
 import json
 import subprocess
@@ -12,13 +13,14 @@ from collections import Counter
 from dataclasses import asdict, replace
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QDateTime, QLocale, QProcess, QRectF, QSettings, QSignalBlocker, QTime, QTimer, Qt, QUrl
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QKeySequence, QPainter
+from PySide6.QtCore import QDate, QDateTime, QEvent, QLocale, QProcess, QRectF, QSettings, QSignalBlocker, QTime, QTimer, Qt, QUrl
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QKeySequence, QPainter, QPalette, QTextCharFormat
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -46,11 +48,16 @@ from PySide6.QtWidgets import (
     QStyleOptionSlider,
     QTableWidget,
     QTableWidgetItem,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from advanced_dialog import AdvancedRenderDialog
 from app_config import (
+    CAMERA_HEIGHT_DEFAULT_PERCENT,
+    CAMERA_HEIGHT_MAX_PERCENT,
+    CAMERA_HEIGHT_MIN_PERCENT,
     PROJECT_FILE_SUFFIX,
     SUPPORTED_MUSIC_SUFFIXES,
     SUPPORTED_TRACK_SUFFIXES,
@@ -61,8 +68,8 @@ from app_config import (
     display_creation_time,
     format_timecode,
     list_video_files,
+    movie_render_settings,
     normalize_creation_time,
-    output_dimensions,
     parse_timecode,
     popup_safe_bounds,
     read_editor_project,
@@ -86,6 +93,7 @@ from runtime_paths import (
     default_output_directory,
     render_worker_executable,
 )
+from ui_theme import install_desktop_theme
 
 
 configure_runtime_environment()
@@ -122,9 +130,10 @@ ERROR_TRANSLATIONS = {
     "无法识别这个时间": "The time could not be parsed.",
     "时间不能小于 0": "The time cannot be less than 0.",
     "秒和分钟不能大于等于 60": "Seconds and minutes must be less than 60.",
-    "请选择有效的 FIT 或 KML 轨迹文件": "Select a valid FIT or KML track file.",
+    "请选择有效的 FIT、GPX 或 KML 轨迹文件": "Select a valid FIT, GPX, or KML track file.",
     "请填写活动名称": "Enter an activity name.",
     "影片时长必须大于 0": "The movie duration must be greater than 0.",
+    "相机高度必须是 50 到 150 之间的整数百分比": "Camera height must be a whole percentage from 50 to 150.",
     "不支持的画面方向或输出画质": "The selected orientation or output quality is not supported.",
 }
 
@@ -160,68 +169,6 @@ def probe_video_creation_time(path: Path) -> str | None:
         return normalize_creation_time(creation) if creation else None
     except (OSError, subprocess.CalledProcessError, json.JSONDecodeError, ValueError):
         return None
-
-
-STYLE = """
-QMainWindow, QDialog { background: #f4f5f4; }
-QWidget { color: #20262d; font-size: 14px; }
-QGroupBox {
-  font-size: 17px; font-weight: 700; border: 1px solid #cbd0d4;
-  border-radius: 6px; margin-top: 12px; padding: 15px 12px 10px 12px; background: #ffffff;
-}
-QGroupBox::title { subcontrol-origin: margin; left: 12px; padding: 0 7px; color: #222a31; }
-QLineEdit, QComboBox, QAbstractSpinBox {
-  min-height: 34px; border: 1px solid #bfc5ca; border-radius: 5px;
-  padding: 0 9px; background: #fbfcfc; color: #20262d;
-  selection-background-color: #f2b633; selection-color: #20262d;
-}
-QLineEdit:focus, QComboBox:focus, QAbstractSpinBox:focus {
-  border: 1px solid #e7a91d; background: white;
-}
-QPushButton {
-  min-height: 34px; padding: 0 15px; border: 1px solid #b9bfc4;
-  border-radius: 5px; background: #f7f8f8;
-}
-QPushButton:hover { background: #ffffff; border-color: #8f979e; }
-QPushButton:pressed { background: #e8ebed; }
-QPushButton#openProjectButton, QPushButton#saveProjectButton {
-  min-height: 44px; min-width: 130px; font-size: 17px; font-weight: 700;
-}
-QPushButton#primaryButton {
-  min-height: 44px; min-width: 175px; font-size: 17px; font-weight: 700;
-  background: #f5b82e; border-color: #e6a716;
-}
-QPushButton#primaryButton:hover { background: #ffc84a; }
-QPushButton#choiceButton { min-width: 120px; }
-QPushButton#choiceButton:checked { background: #f5bd3d; border-color: #e5a91e; font-weight: 700; }
-QLabel#title { font-size: 28px; font-weight: 800; }
-QLabel#subtitle { color: #69727a; font-size: 14px; }
-QLabel#success { color: #2f8b3a; font-weight: 650; }
-QLabel#summary { background: #f0f7e8; border-radius: 5px; padding: 8px 11px; }
-QTableWidget, QListWidget, QPlainTextEdit {
-  border: 1px solid #c5cbd0; background: white; alternate-background-color: #f5f7f8;
-}
-QHeaderView::section { background: #edf0f2; padding: 7px; border: none; border-right: 1px solid #d5dade; }
-QCalendarWidget { background: #ffffff; color: #20262d; }
-QCalendarWidget QWidget#qt_calendar_navigationbar {
-  background: #edf0f2; border-bottom: 1px solid #d5dade;
-}
-QCalendarWidget QToolButton {
-  color: #20262d; background: transparent; border: none; font-weight: 700;
-}
-QCalendarWidget QToolButton:hover { background: #ffffff; }
-QCalendarWidget QMenu { background: #ffffff; color: #20262d; }
-QCalendarWidget QSpinBox {
-  background: #ffffff; color: #20262d; selection-background-color: #f2b633;
-}
-QCalendarWidget QAbstractItemView:enabled {
-  background: #ffffff; color: #20262d; alternate-background-color: #ffffff;
-  selection-background-color: #f5b82e; selection-color: #20262d; outline: none;
-}
-QCalendarWidget QAbstractItemView:disabled { color: #9aa1a7; }
-QProgressBar { border: 1px solid #c1c7cc; border-radius: 5px; text-align: center; background: white; }
-QProgressBar::chunk { background: #f2b633; border-radius: 4px; }
-"""
 
 
 class ChoiceButtons(QWidget):
@@ -264,6 +211,28 @@ class OptionalDateTimeEdit(QDateTimeEdit):
         ))
         self.setDateTime(self.empty_value)
         self.setCalendarPopup(True)
+        calendar = self.calendarWidget()
+        for name, direction in (
+            ("qt_calendar_prevmonth", Qt.LeftArrow),
+            ("qt_calendar_nextmonth", Qt.RightArrow),
+        ):
+            button = calendar.findChild(QToolButton, name)
+            if button:
+                button.setIcon(QIcon())
+                button.setArrowType(direction)
+        self._update_calendar_text()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() == QEvent.PaletteChange and self.calendarPopup():
+            self._update_calendar_text()
+
+    def _update_calendar_text(self) -> None:
+        dark = self.palette().color(QPalette.Window).lightness() < 128
+        weekend = QTextCharFormat()
+        weekend.setForeground(QColor("#ff9494" if dark else "#a9252e"))
+        for day in (Qt.Saturday, Qt.Sunday):
+            self.calendarWidget().setWeekdayTextFormat(day, weekend)
 
     def clear_value(self) -> None:
         blocker = QSignalBlocker(self)
@@ -360,19 +329,21 @@ class SegmentTimelineSlider(QSlider):
             bounds = QRectF(left, marker_top, max(1.0, right - left), marker_height)
             painter.drawRoundedRect(bounds, 2.5, 2.5)
 
+        dark = self.palette().color(QPalette.Window).lightness() < 128
+        draft_color = QColor("#ff9494" if dark else "#dc2626")
         painter.save()
-        painter.setBrush(QColor("#ef4444"))
+        painter.setBrush(QColor("#ff6565" if dark else "#ef4444"))
         painter.setClipRect(groove.adjusted(0, -3, 0, 3))
         for start, end in self._segment_ranges:
             draw_range(start, end)
         draft_end = self.sliderPosition() if self._follow_playhead else self._draft_end
         if self._draft_start is not None and draft_end is not None:
-            painter.setBrush(QColor("#dc2626"))
+            painter.setBrush(draft_color)
             draw_range(self._draft_start, draft_end)
         painter.restore()
 
         # Keep the tops of the endpoint marks visible above the seek handle.
-        painter.setBrush(QColor("#dc2626"))
+        painter.setBrush(draft_color)
         flag_top = max(1, min(handle.top(), marker_top) - 6)
         for endpoint in (self._draft_start, self._draft_end):
             if endpoint is not None:
@@ -421,7 +392,7 @@ class ClipEditorDialog(QDialog):
                 "and end points. You can add multiple clips from one video.",
             )
         )
-        intro.setStyleSheet("color:#5f6870; padding:3px 0 7px 0;")
+        intro.setObjectName("clipIntro")
         root.addWidget(intro)
 
         splitter = QSplitter()
@@ -444,7 +415,7 @@ class ClipEditorDialog(QDialog):
         right_layout.setContentsMargins(5, 0, 0, 0)
         self.video_widget = QVideoWidget()
         self.video_widget.setMinimumHeight(290)
-        self.video_widget.setStyleSheet("background:#111; border:1px solid #30363a;")
+        self.video_widget.setObjectName("videoPreview")
         self.player.setVideoOutput(self.video_widget)
         right_layout.addWidget(self.video_widget, 3)
 
@@ -473,7 +444,7 @@ class ClipEditorDialog(QDialog):
         creation_row.addWidget(self.apply_creation_time_button)
         right_layout.addLayout(creation_row)
         self.creation_time_status = QLabel("")
-        self.creation_time_status.setStyleSheet("color:#68727a; padding-bottom:3px;")
+        self.creation_time_status.setObjectName("clipTimeStatus")
         right_layout.addWidget(self.creation_time_status)
 
         controls = QHBoxLayout()
@@ -910,6 +881,7 @@ class MainWindow(QMainWindow):
         self.settings = QSettings("OpenAI-Codex", "3DTrackMovieGenerator")
         self.segments: list[Segment] = []
         self.photo_events: list[PhotoEvent] = []
+        self.advanced: dict = {}
         self.project_path: Path | None = None
         self.process: QProcess | None = None
         self.progress_dialog: RenderDialog | None = None
@@ -927,13 +899,15 @@ class MainWindow(QMainWindow):
     def error_text(self, error: Exception | str) -> str:
         return localized_error(self.language, error)
 
-    def _capture_form(self) -> dict[str, str | float]:
+    def _capture_form(self) -> dict[str, str | float | int | bool]:
         return {
             "track": self.track_edit.text(),
+            "gcj02_to_wgs84": self.gcj02_checkbox.isChecked(),
             "name": self.name_edit.text(),
             "orientation": self.orientation.value(),
             "duration": self.duration_combo.currentText(),
             "quality": self.quality.value(),
+            "camera_height": self.camera_height_slider.value(),
             "media": self.media_edit.text(),
             "photos": self.photos_edit.text(),
             "music": self.music_edit.text(),
@@ -943,6 +917,10 @@ class MainWindow(QMainWindow):
 
     def _toggle_language(self) -> None:
         state = self._capture_form()
+        try:
+            duration = self._duration()
+        except ValueError:
+            duration = None
         self.language = "en" if self.language == "zh" else "zh"
         app_name = APP_NAMES[self.language]
         self.setWindowTitle(
@@ -956,13 +934,15 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._build_menu()
         self.track_edit.setText(state["track"])
+        self.gcj02_checkbox.setChecked(bool(state["gcj02_to_wgs84"]))
         self.name_edit.setText(state["name"])
         self.orientation.set_value(state["orientation"])
-        duration_match = re.search(r"\d+(?:\.\d+)?", state["duration"])
-        if duration_match:
-            seconds = duration_match.group()
-            self.duration_combo.setCurrentText(self.t(f"{seconds}秒", f"{seconds} sec"))
+        if duration is None:
+            self.duration_combo.setCurrentText(state["duration"])
+        else:
+            self._set_duration(duration)
         self.quality.set_value(state["quality"])
+        self.camera_height_slider.setValue(int(state["camera_height"]))
         self.media_edit.setText(state["media"])
         self.photos_edit.setText(state["photos"])
         self.music_edit.setText(state["music"])
@@ -1003,8 +983,8 @@ class MainWindow(QMainWindow):
                     f"About {APP_NAMES['en']}",
                 ),
                 self.t(
-                    "导入 FIT/KML 轨迹、实拍片段、照片和背景音乐，生成 3D 轨迹影片。",
-                    "Import a FIT/KML track, video clips, photos, and background music to create a 3D track movie.",
+                    "导入 FIT/GPX/KML 轨迹、实拍片段、照片和背景音乐，生成 3D 轨迹影片。",
+                    "Import a FIT/GPX/KML track, video clips, photos, and background music to create a 3D track movie.",
                 ),
             )
         )
@@ -1019,7 +999,7 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         icon = QLabel("⌁")
-        icon.setStyleSheet("color:#eeaa1f; font-size:42px; font-weight:900;")
+        icon.setObjectName("brandMark")
         titles = QVBoxLayout()
         title = QLabel(APP_NAMES[self.language])
         title.setObjectName("title")
@@ -1047,12 +1027,18 @@ class MainWindow(QMainWindow):
         self.track_edit = QLineEdit()
         track_button = QPushButton(self.t("选择文件", "Choose File"))
         track_button.clicked.connect(self._choose_track)
+        self.gcj02_checkbox = QCheckBox(self.t("GCJ-02 转 WGS-84", "GCJ-02 to WGS-84"))
+        self.gcj02_checkbox.setToolTip(self.t(
+            "轨迹来自中国大陆地图坐标时启用；普通 GPS/FIT 轨迹请勿勾选",
+            "Enable for tracks exported in mainland China map coordinates; leave off for normal GPS/FIT tracks",
+        ))
         self.name_edit = QLineEdit()
         activity.addWidget(QLabel(self.t("轨迹文件", "Track File")), 0, 0)
         activity.addWidget(self.track_edit, 0, 1)
         activity.addWidget(track_button, 0, 2)
+        activity.addWidget(self.gcj02_checkbox, 0, 3)
         activity.addWidget(QLabel(self.t("活动名称", "Activity Name")), 1, 0)
-        activity.addWidget(self.name_edit, 1, 1, 1, 2)
+        activity.addWidget(self.name_edit, 1, 1, 1, 3)
         root.addWidget(activity_box)
 
         settings_box = QGroupBox(self.t("影片设置", "Movie Settings"))
@@ -1079,6 +1065,26 @@ class MainWindow(QMainWindow):
         settings.addWidget(self.duration_combo, 0, 3)
         settings.addWidget(QLabel(self.t("输出画质", "Output Quality")), 0, 4)
         settings.addWidget(self.quality, 0, 5)
+        camera_height_name = self.t("相机高度", "Camera Height")
+        self.camera_height_hint = self.t(
+            "调低可拉近跟随镜头并放平角度。100% 为默认取景。",
+            "Lower values make the follow camera closer and more level. 100% is the default framing.",
+        )
+        self.camera_height_slider = QSlider(Qt.Orientation.Horizontal)
+        self.camera_height_slider.setRange(CAMERA_HEIGHT_MIN_PERCENT, CAMERA_HEIGHT_MAX_PERCENT)
+        self.camera_height_slider.setValue(CAMERA_HEIGHT_DEFAULT_PERCENT)
+        self.camera_height_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
+        self.camera_height_slider.setTickInterval(50)
+        self.camera_height_slider.setAccessibleName(camera_height_name)
+        self.camera_height_value = QLabel()
+        self.camera_height_slider.valueChanged.connect(self._sync_camera_height)
+        self.advanced_button = QPushButton(self.t("高级参数…", "Advanced Parameters…"))
+        self.advanced_button.clicked.connect(self._edit_advanced)
+        settings.addWidget(QLabel(camera_height_name), 1, 0)
+        settings.addWidget(self.camera_height_slider, 1, 1, 1, 3)
+        settings.addWidget(self.camera_height_value, 1, 4)
+        settings.addWidget(self.advanced_button, 1, 5)
+        self._sync_camera_height()
         root.addWidget(settings_box)
 
         media_box = QGroupBox(self.t("素材", "Media"))
@@ -1166,6 +1172,36 @@ class MainWindow(QMainWindow):
         footer.addWidget(generate_button)
         root.addLayout(footer)
 
+    def _sync_camera_height(self) -> None:
+        override = self.advanced.get("camera_follow_scale")
+        self.camera_height_slider.setEnabled(override is None)
+        if override is None:
+            self.camera_height_value.setText(f"{self.camera_height_slider.value()}%")
+            hint = self.camera_height_hint
+        else:
+            self.camera_height_value.setText(f"{override * 100:.9g}%")
+            hint = self.t("跟随距离倍率已在高级参数中设置。", "The follow range scale is set in Advanced Parameters.")
+        self.camera_height_slider.setToolTip(hint)
+        self.camera_height_value.setToolTip(hint)
+
+    def _edit_advanced(self) -> None:
+        state = self._capture_form()
+        try:
+            state["duration"] = str(self._duration())
+        except ValueError:
+            pass
+        dialog = AdvancedRenderDialog(state, self.advanced, self, language=self.language)
+        if dialog.exec() == QDialog.Accepted:
+            self.advanced = dialog.overrides
+            current = dialog.standard
+            self.track_edit.setText(current["track"])
+            self.gcj02_checkbox.setChecked(current["gcj02_to_wgs84"])
+            self.name_edit.setText(current["name"])
+            self._set_duration(current["duration"])
+            self.output_edit.setText(current["output"])
+            self._sync_camera_height()
+            self._update_status()
+
     def _last_directory(self, key: str, fallback: str = "") -> str:
         return str(self.settings.value(key, fallback))
 
@@ -1187,6 +1223,9 @@ class MainWindow(QMainWindow):
             photo_events=[asdict(event) for event in self.photo_events],
             music_file=optional_path(self.music_edit.text()),
             music_start_offset_seconds=self.music_start_offset.value(),
+            gcj02_to_wgs84=self.gcj02_checkbox.isChecked(),
+            camera_height_percent=self.camera_height_slider.value(),
+            advanced=self.advanced,
         )
 
     def _save_project(self, _checked: bool = False, *, save_as: bool = False) -> bool:
@@ -1252,11 +1291,14 @@ class MainWindow(QMainWindow):
             return
 
         self.track_edit.setText(document["track"]["file"])
+        self.gcj02_checkbox.setChecked(document["track"].get("gcj02_to_wgs84", False))
         self.name_edit.setText(str(document["track"].get("name", "")))
         self.orientation.set_value(document["movie"]["orientation"])
-        seconds = document["movie"]["seconds"]
-        self.duration_combo.setCurrentText(self.t(f"{seconds:g}秒", f"{seconds:g} sec"))
+        self._set_duration(document["movie"]["seconds"])
         self.quality.set_value(document["movie"]["quality"])
+        self.advanced = document["movie"]["advanced"]
+        self.camera_height_slider.setValue(document["movie"]["camera_height_percent"])
+        self._sync_camera_height()
         self.media_edit.setText(document["video"]["directory"])
         self.segments = document["video"]["segments"]
         self.photos_edit.setText(document["photos"]["directory"])
@@ -1274,7 +1316,10 @@ class MainWindow(QMainWindow):
             self,
             self.t("选择轨迹文件", "Choose Track File"),
             self._last_directory("trackDirectory"),
-            self.t("轨迹文件 (*.fit *.FIT *.kml *.KML)", "Track files (*.fit *.FIT *.kml *.KML)"),
+            self.t(
+                "轨迹文件 (*.fit *.FIT *.gpx *.GPX *.kml *.KML)",
+                "Track files (*.fit *.FIT *.gpx *.GPX *.kml *.KML)",
+            ),
         )
         if not filename:
             return
@@ -1364,7 +1409,9 @@ class MainWindow(QMainWindow):
         track = Path(self.track_edit.text().strip())
         if track.is_file():
             try:
-                metadata = prepare(track, None)
+                metadata = prepare(
+                    track, None, gcj02_to_wgs84=self.gcj02_checkbox.isChecked()
+                )
                 activity = tuple(activity_wall_time(metadata[key]) for key in ("start", "end"))
             except (OSError, ValueError, RuntimeError, SyntaxError) as error:
                 QMessageBox.warning(
@@ -1384,12 +1431,15 @@ class MainWindow(QMainWindow):
                 ), self.error_text(error))
         try:
             seconds = self._duration()
+            render = movie_render_settings(
+                self.orientation.value(), self.quality.value(), self.camera_height_slider.value(), self.advanced
+            )
         except ValueError as error:
             QMessageBox.warning(self, self.t("请检查影片时长", "Check Movie Duration"), self.error_text(error))
             return
-        bounds = popup_safe_bounds(*output_dimensions(self.orientation.value(), self.quality.value()))
+        bounds = popup_safe_bounds(render["width"], render["height"])
         dialog = PhotoEditorDialog(directory, files, self.photo_events, activity, groups, seconds, bounds,
-                                   self, language=self.language)
+                                   self, language=self.language, render=render)
         if dialog.exec() == QDialog.Accepted:
             self.photo_events = dialog.events
             self._update_photo_summary()
@@ -1465,10 +1515,20 @@ class MainWindow(QMainWindow):
             ))
 
     def _duration(self) -> float:
-        match = re.search(r"\d+(?:\.\d+)?", self.duration_combo.currentText())
-        if not match:
+        text = re.sub(r"\s*(?:秒|sec)\s*$", "", self.duration_combo.currentText().strip())
+        try:
+            seconds = float(text)
+        except ValueError:
+            seconds = 0
+        if not math.isfinite(seconds) or seconds <= 0:
             raise ValueError(self.t("请输入有效的影片时长", "Enter a valid movie duration."))
-        return float(match.group())
+        return seconds
+
+    def _set_duration(self, value: float) -> None:
+        seconds = str(value)
+        if seconds.endswith(".0"):
+            seconds = seconds[:-2]
+        self.duration_combo.setCurrentText(self.t(f"{seconds}秒", f"{seconds} sec"))
 
     def _build_config(self, preview: bool) -> tuple[dict, Path, Path]:
         track = Path(self.track_edit.text().strip())
@@ -1497,6 +1557,9 @@ class MainWindow(QMainWindow):
             music_file=music_file,
             music_start_offset_seconds=self.music_start_offset.value(),
             preview=preview,
+            gcj02_to_wgs84=self.gcj02_checkbox.isChecked(),
+            camera_height_percent=self.camera_height_slider.value(),
+            advanced=self.advanced,
         )
         suffix = "preview-project.json" if preview else "project.json"
         config_path = output_directory / ".3d_track_work" / f"{safe_filename(self.name_edit.text())}-{suffix}"
@@ -1644,6 +1707,7 @@ class MainWindow(QMainWindow):
             )
             return
         self.track_edit.clear()
+        self.gcj02_checkbox.setChecked(False)
         self.name_edit.clear()
         self.media_edit.clear()
         self.photos_edit.clear()
@@ -1651,10 +1715,13 @@ class MainWindow(QMainWindow):
         self.music_start_offset.setValue(0.0)
         self.segments = []
         self.photo_events = []
+        self.advanced = {}
         self.project_path = None
         self.setWindowTitle(APP_NAMES[self.language])
         self.orientation.set_value("landscape")
         self.quality.set_value("1080p")
+        self.camera_height_slider.setValue(CAMERA_HEIGHT_DEFAULT_PERCENT)
+        self._sync_camera_height()
         self.duration_combo.setCurrentText(self.t("30秒", "30 sec"))
         self._update_summary()
 
@@ -1684,7 +1751,7 @@ def main() -> int:
     app.setApplicationName(APP_NAMES[system_language()])
     app.setOrganizationName("3DTrackMovie")
     app.setStyle("Fusion")
-    app.setStyleSheet(STYLE)
+    install_desktop_theme(app)
     window = MainWindow()
     window.show()
     return app.exec()

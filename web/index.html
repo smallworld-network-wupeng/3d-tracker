@@ -14,27 +14,22 @@
     <canvas id="routeOverlay" class="route-overlay"></canvas>
     <div class="vignette"></div>
     <div class="activity-hud" id="activityHud">
-      <header class="title-card" id="titleCard">
-        <div class="eyebrow">TRAIL REPLAY · 3D TRACK</div>
-        <h1 id="activityName">载入轨迹中…</h1>
-        <div class="date" id="activityDate"></div>
-        <div class="intro-summary" id="introSummary"></div>
-      </header>
-      <section class="elevation-panel" id="elevationPanel">
-        <canvas id="elevationProfile" width="460" height="92"></canvas>
-        <div class="stats">
-          <div class="stat"><span id="distance">0.00</span><small>KM</small></div>
-          <div class="divider"></div>
-          <div class="stat"><span id="elapsed">00:00:00</span><small>用时</small></div>
-          <div class="divider"></div>
-          <div class="stat"><span id="altitude">0</span><small>海拔 M</small></div>
-        </div>
-      </section>
-      <aside class="persistent-title" id="persistentTitle">
-        <div class="persistent-eyebrow">FIT ACTIVITY</div>
-        <div class="persistent-name" id="persistentActivityName">载入活动标题…</div>
-        <div class="persistent-source" id="persistentSource"></div>
-      </aside>
+      <div class="activity-overlays">
+        <header class="title-card" id="titleCard">
+          <div class="eyebrow">TRAIL REPLAY · 3D TRACK</div>
+          <h1 id="activityName">载入轨迹中…</h1>
+          <div class="date" id="activityDate"></div>
+          <div class="intro-summary" id="introSummary"></div>
+        </header>
+        <section class="elevation-panel" id="elevationPanel">
+          <canvas id="elevationProfile" width="460" height="92"></canvas>
+          <div class="stats">
+            <div class="stat"><span id="distance">0.00</span><small>KM</small></div>
+            <div class="stat"><span id="elapsed">00:00:00</span><small>用时</small></div>
+            <div class="stat"><span id="altitude">0</span><small>海拔 M</small></div>
+          </div>
+        </section>
+      </div>
       <div class="progress"><div id="progressBar"></div></div>
       <div class="legend"><i></i><span>已完成轨迹</span></div>
       <section class="live-metrics" id="liveMetrics">

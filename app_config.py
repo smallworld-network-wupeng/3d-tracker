@@ -11,14 +11,19 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
+from render_options import TRACK_KEYS, validate_framing, validate_overrides
 
-SUPPORTED_TRACK_SUFFIXES = {".fit", ".kml"}
+
+SUPPORTED_TRACK_SUFFIXES = {".fit", ".gpx", ".kml"}
 SUPPORTED_VIDEO_SUFFIXES = {".mp4", ".mov", ".m4v"}
 SUPPORTED_MUSIC_SUFFIXES = {".mp3", ".wav", ".m4a", ".aac", ".flac"}
 INTRO_RATIO = 0.07
 OUTRO_RATIO = 0.20
 VIDEO_GROUP_WINDOW = 600
 DEFAULT_FPS = 30
+CAMERA_HEIGHT_MIN_PERCENT = 50
+CAMERA_HEIGHT_DEFAULT_PERCENT = 100
+CAMERA_HEIGHT_MAX_PERCENT = 150
 SEGMENT_CONFIG_FILENAME = "video_segments.json"
 SEGMENT_CONFIG_SCHEMA_VERSION = 1
 PROJECT_FILE_SUFFIX = ".3dtrack"
@@ -266,6 +271,11 @@ def _resolve_project_path(value: object, project_directory: Path, location: str)
     return str(path.resolve())
 
 
+def validate_camera_height_percent(value: int) -> None:
+    if type(value) is not int or not CAMERA_HEIGHT_MIN_PERCENT <= value <= CAMERA_HEIGHT_MAX_PERCENT:
+        raise ValueError("相机高度必须是 50 到 150 之间的整数百分比")
+
+
 def build_editor_project(
     *,
     project_path: Path,
@@ -281,6 +291,9 @@ def build_editor_project(
     photo_events: list[dict],
     music_file: Path | None,
     music_start_offset_seconds: float,
+    gcj02_to_wgs84: bool = False,
+    camera_height_percent: int = CAMERA_HEIGHT_DEFAULT_PERCENT,
+    advanced: dict | None = None,
 ) -> dict:
     """Build the single, user-facing project document used by the editor."""
 
@@ -290,8 +303,13 @@ def build_editor_project(
         raise ValueError("不支持的输出画质")
     if seconds <= 0:
         raise ValueError("影片时长必须大于 0")
+    validate_camera_height_percent(camera_height_percent)
+    advanced = validate_overrides(advanced)
+    movie_render_settings(orientation, quality, camera_height_percent, advanced)
     if music_start_offset_seconds < 0:
         raise ValueError("背景音乐开始偏移不能小于 0")
+    if not isinstance(gcj02_to_wgs84, bool):
+        raise ValueError("GCJ-02 转 WGS-84 选项必须是布尔值")
     for segment in segments:
         segment.validate()
 
@@ -302,11 +320,14 @@ def build_editor_project(
         "track": {
             "file": _project_path_value(track_file, root),
             "name": activity_name.strip(),
+            "gcj02_to_wgs84": gcj02_to_wgs84,
         },
         "movie": {
             "orientation": orientation,
             "quality": quality,
             "seconds": float(seconds),
+            "camera_height_percent": camera_height_percent,
+            **({"advanced": advanced} if advanced else {}),
         },
         "video": {
             "directory": _project_path_value(media_directory, root),
@@ -354,8 +375,11 @@ def read_editor_project(path: Path) -> dict:
         if not isinstance(document.get(key), dict):
             raise ValueError(f"项目文件中的 {key} 必须是 JSON 对象")
     movie = document["movie"]
-    if not isinstance(document["track"].get("name", ""), str):
+    track = document["track"]
+    if not isinstance(track.get("name", ""), str):
         raise ValueError("项目文件中的活动名称必须是字符串")
+    if not isinstance(track.get("gcj02_to_wgs84", False), bool):
+        raise ValueError("项目文件中的 GCJ-02 转 WGS-84 选项无效")
     if movie.get("orientation") not in {"landscape", "portrait"}:
         raise ValueError("项目文件中的画面方向无效")
     if movie.get("quality") not in {"720p", "1080p"}:
@@ -363,6 +387,10 @@ def read_editor_project(path: Path) -> dict:
     seconds = movie.get("seconds")
     if not _is_json_number(seconds) or seconds <= 0:
         raise ValueError("项目文件中的影片时长无效")
+    camera_height_percent = movie.get("camera_height_percent", CAMERA_HEIGHT_DEFAULT_PERCENT)
+    validate_camera_height_percent(camera_height_percent)
+    advanced = validate_overrides(movie.get("advanced", {}))
+    movie_render_settings(movie["orientation"], movie["quality"], camera_height_percent, advanced)
     music_offset = document["music"].get("start_offset_seconds", 0.0)
     if not _is_json_number(music_offset) or music_offset < 0:
         raise ValueError("项目文件中的背景音乐开始偏移无效")
@@ -390,13 +418,17 @@ def read_editor_project(path: Path) -> dict:
         segments.append(segment)
 
     root = path.expanduser().resolve().parent
-    track = document["track"]
     music = document["music"]
     output = document["output"]
     video = document["video"]
     photos = document["photos"]
     result = dict(document)
-    result["track"] = dict(track, file=_resolve_project_path(track.get("file", ""), root, "track.file"))
+    result["movie"] = dict(movie, camera_height_percent=camera_height_percent, advanced=advanced)
+    result["track"] = dict(
+        track,
+        file=_resolve_project_path(track.get("file", ""), root, "track.file"),
+        gcj02_to_wgs84=track.get("gcj02_to_wgs84", False),
+    )
     result["video"] = dict(
         video,
         directory=_resolve_project_path(video.get("directory", ""), root, "video.directory"),
@@ -458,84 +490,29 @@ def popup_safe_bounds(canvas_width: int, canvas_height: int) -> tuple[int, int]:
     return even(canvas_width * width_ratio), even(canvas_height * height_ratio)
 
 
-def build_project_config(
-    *,
-    track_file: Path,
-    activity_name: str,
-    orientation: str,
-    quality: str,
-    seconds: float,
-    output_directory: Path,
-    media_directory: Path | None = None,
-    segments: list[Segment] | None = None,
-    photo_directory: Path | None = None,
-    photo_events: list[dict] | None = None,
-    music_file: Path | None = None,
-    music_start_offset_seconds: float = 0.0,
-    preview: bool = False,
-) -> tuple[dict, Path]:
-    """Build the existing pipeline's JSON while keeping expert values internal."""
-
-    if not track_file.is_file() or track_file.suffix.lower() not in SUPPORTED_TRACK_SUFFIXES:
-        raise ValueError("请选择有效的 FIT 或 KML 轨迹文件")
-    if not activity_name.strip():
-        raise ValueError("请填写活动名称")
-    if seconds <= 0:
-        raise ValueError("影片时长必须大于 0")
-    if music_start_offset_seconds < 0:
-        raise ValueError("背景音乐开始偏移不能小于 0")
-
-    output_directory = output_directory.resolve()
-    work_directory = output_directory / ".3d_track_work"
-    stem = safe_filename(activity_name)
+def movie_render_defaults(orientation: str, quality: str, camera_height_percent: int) -> dict:
     width, height = output_dimensions(orientation, quality)
-
-    selected_segments = segments or []
-    selected_photos = photo_events or []
-    clips_enabled = bool(
-        not preview
-        and media_directory
-        and media_directory.is_dir()
-        and selected_segments
-    )
-    photos_enabled = bool(
-        not preview
-        and photo_directory
-        and any(event.get("enabled", False) for event in selected_photos)
-    )
-    media_enabled = clips_enabled or photos_enabled
-    music_enabled = bool(not preview and music_file and music_file.is_file())
-    has_postprocessing = media_enabled or music_enabled
-
-    final_output = output_directory / f"{stem}.mp4"
-    map_output = work_directory / ("preview.mp4" if preview else f"{stem}-map.mp4")
-    if not has_postprocessing and not preview:
-        map_output = final_output
-    media_output = final_output if media_enabled and not music_enabled else work_directory / f"{stem}-clips.mp4"
-
     is_portrait = orientation == "portrait"
-    render_seconds = min(8.0, seconds) if preview else float(seconds)
-    render_fps = 15 if preview else DEFAULT_FPS
-    if preview:
-        width, height = ((960, 540) if not is_portrait else (540, 960))
-
-    popup_width, popup_height = popup_safe_bounds(width, height)
-
-    render = {
-        "output": str(map_output),
-        "seconds": render_seconds,
-        "fps": render_fps,
+    return {
         "width": width,
         "height": height,
+        "fps": DEFAULT_FPS,
+        "sample_seconds": 5.0,
+        "simplify_meters": 2.0,
+        "no_terrain": False,
+        "no_imagery": False,
         "terrain_max_level": 14,
         "terrain_exaggeration": 1.35,
         "imagery_max_level": 14,
         "imagery_margin_deg": 0.15,
         "intro_ratio": INTRO_RATIO,
         "outro_ratio": OUTRO_RATIO,
-        "camera_pitch_deg": -57.0,
+        "camera_pitch_deg": -42.0,
+        "camera_close_pitch_deg": -23.0,
         "camera_range_m": 11500.0 if is_portrait else 9500.0,
         "auto_camera_range": True,
+        "camera_follow_scale": camera_height_percent / 100,
+        "camera_follow_min_range_m": 500.0,
         "camera_min_range_m": 3000.0 if is_portrait else 2200.0,
         "camera_max_range_m": 120000.0,
         "camera_fit_horizontal": 0.78 if is_portrait else 0.74,
@@ -544,6 +521,10 @@ def build_project_config(
         "camera_screen_y": 0.08 if is_portrait else 0.14,
         "camera_look_ahead_m": 500.0,
         "camera_target_lead": 0.65,
+        "camera_smoothing_seconds": 6.0,
+        "camera_smoothing_samples": 300,
+        "camera_outlier_meters": 180.0,
+        "camera_transition_seconds": 1.6,
         "orbit_start_deg": 18.0,
         "orbit_degrees": 70.0,
         "overview_heading_deg": 18.0,
@@ -564,6 +545,90 @@ def build_project_config(
         "preset": "veryfast",
     }
 
+
+def movie_render_settings(orientation: str, quality: str, camera_height_percent: int, overrides: dict | None) -> dict:
+    values = movie_render_defaults(orientation, quality, camera_height_percent)
+    values.update(validate_overrides(overrides))
+    validate_framing(values)
+    return values
+
+
+def build_project_config(
+    *,
+    track_file: Path,
+    activity_name: str,
+    orientation: str,
+    quality: str,
+    seconds: float,
+    output_directory: Path,
+    media_directory: Path | None = None,
+    segments: list[Segment] | None = None,
+    photo_directory: Path | None = None,
+    photo_events: list[dict] | None = None,
+    music_file: Path | None = None,
+    music_start_offset_seconds: float = 0.0,
+    preview: bool = False,
+    gcj02_to_wgs84: bool = False,
+    camera_height_percent: int = CAMERA_HEIGHT_DEFAULT_PERCENT,
+    advanced: dict | None = None,
+) -> tuple[dict, Path]:
+    """Build the configuration used by the render, media, and music stages."""
+
+    if not track_file.is_file() or track_file.suffix.lower() not in SUPPORTED_TRACK_SUFFIXES:
+        raise ValueError("请选择有效的 FIT、GPX 或 KML 轨迹文件")
+    if not activity_name.strip():
+        raise ValueError("请填写活动名称")
+    if seconds <= 0:
+        raise ValueError("影片时长必须大于 0")
+    validate_camera_height_percent(camera_height_percent)
+    if music_start_offset_seconds < 0:
+        raise ValueError("背景音乐开始偏移不能小于 0")
+    if not isinstance(gcj02_to_wgs84, bool):
+        raise ValueError("GCJ-02 转 WGS-84 选项必须是布尔值")
+
+    output_directory = output_directory.resolve()
+    work_directory = output_directory / ".3d_track_work"
+    stem = safe_filename(activity_name)
+    render = movie_render_settings(orientation, quality, camera_height_percent, advanced)
+    track_options = {key: render.pop(key) for key in TRACK_KEYS}
+    filename = render.pop("output_filename", f"{stem}.mp4")
+    width, height = render["width"], render["height"]
+    is_portrait = height > width
+
+    selected_segments = segments or []
+    selected_photos = photo_events or []
+    clips_enabled = bool(
+        not preview
+        and media_directory
+        and media_directory.is_dir()
+        and selected_segments
+    )
+    photos_enabled = bool(
+        not preview
+        and photo_directory
+        and any(event.get("enabled", False) for event in selected_photos)
+    )
+    media_enabled = clips_enabled or photos_enabled
+    music_enabled = bool(not preview and music_file and music_file.is_file())
+    has_postprocessing = media_enabled or music_enabled
+
+    final_output = output_directory / filename
+    map_output = work_directory / ("preview.mp4" if preview else f"{stem}-map.mp4")
+    if not has_postprocessing and not preview:
+        map_output = final_output
+    media_output = final_output if media_enabled and not music_enabled else work_directory / f"{stem}-clips.mp4"
+
+    if preview:
+        max_width, max_height = (540, 960) if is_portrait else (960, 540)
+        scale = min(1.0, max_width / width, max_height / height)
+        width, height = (max(2, round(dimension * scale / 2) * 2) for dimension in (width, height))
+        render["fps"] = min(15, render["fps"])
+    popup_width, popup_height = popup_safe_bounds(width, height)
+    render.update(
+        output=str(map_output), seconds=min(8.0, seconds) if preview else float(seconds),
+        width=width, height=height,
+    )
+
     config = {
         "schema_version": 1,
         "project": {
@@ -574,8 +639,8 @@ def build_project_config(
         "track": {
             "file": str(track_file.resolve()),
             "name": activity_name.strip(),
-            "sample_seconds": 5.0,
-            "simplify_meters": 2.0,
+            **track_options,
+            "gcj02_to_wgs84": gcj02_to_wgs84,
         },
         "render": render,
         "media": {

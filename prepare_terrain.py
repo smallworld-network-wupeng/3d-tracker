@@ -5,13 +5,24 @@ from __future__ import annotations
 
 import argparse
 import math
+import random
 import time
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 
 TERRARIUM_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
+# The public Terrarium pyramid stops at z15.  Asking S3 for z16 currently
+# returns 404, so higher Cesium detail levels must be derived from z15 tiles.
+TERRARIUM_MAX_LEVEL = 15
+
+
+def effective_max_level(max_level: int) -> int:
+    if max_level < 0:
+        raise ValueError("地形最高层级不能小于 0")
+    return min(max_level, TERRARIUM_MAX_LEVEL)
 
 
 def lon_lat_to_tile(lon: float, lat: float, level: int) -> tuple[int, int]:
@@ -25,7 +36,7 @@ def lon_lat_to_tile(lon: float, lat: float, level: int) -> tuple[int, int]:
 def tile_list(bounds: list[float], max_level: int, padding: int = 3) -> list[tuple[int, int, int]]:
     west, south, east, north = bounds
     tiles = []
-    for level in range(max_level + 1):
+    for level in range(effective_max_level(max_level) + 1):
         southwest = lon_lat_to_tile(west, south, level)
         northeast = lon_lat_to_tile(east, north, level)
         count = 2**level
@@ -38,19 +49,25 @@ def tile_list(bounds: list[float], max_level: int, padding: int = 3) -> list[tup
     return tiles
 
 
-def download_tile(tile: tuple[int, int, int], output_dir: Path, retries: int = 3) -> bool:
+def download_tile(tile: tuple[int, int, int], output_dir: Path, retries: int = 7) -> bool:
     level, x, y = tile
     target = output_dir / str(level) / str(x) / f"{y}.png"
     if target.exists() and target.stat().st_size > 100:
         return False
     target.parent.mkdir(parents=True, exist_ok=True)
-    request = urllib.request.Request(
-        TERRARIUM_URL.format(z=level, x=x, y=y),
-        headers={"User-Agent": "cesium-track-video/0.1 (local terrain cache)"},
-    )
     last_error = None
     for attempt in range(retries):
         try:
+            # Construct a fresh request for every attempt.  Reusing a request
+            # after S3 closes a keep-alive connection can immediately fail
+            # again on some Python/SSL combinations.
+            request = urllib.request.Request(
+                TERRARIUM_URL.format(z=level, x=x, y=y),
+                headers={
+                    "User-Agent": "cesium-track-video/0.1 (local terrain cache)",
+                    "Connection": "close",
+                },
+            )
             with urllib.request.urlopen(request, timeout=30) as response:
                 content = response.read()
             if not content.startswith(b"\x89PNG"):
@@ -61,11 +78,30 @@ def download_tile(tile: tuple[int, int, int], output_dir: Path, retries: int = 3
             return True
         except Exception as error:
             last_error = error
-            time.sleep(0.4 * (attempt + 1))
+            # A missing tile will not appear after retrying.  Transient server,
+            # throttling, TLS and connection-reset failures should back off.
+            permanent_client_error = (
+                isinstance(error, urllib.error.HTTPError)
+                and 400 <= error.code < 500
+                and error.code not in {408, 429}
+            )
+            if permanent_client_error:
+                break
+            if attempt + 1 < retries:
+                delay = min(8.0, 0.5 * (2**attempt)) + random.uniform(0.0, 0.25)
+                time.sleep(delay)
     raise RuntimeError(f"DEM 下载失败 z={level} x={x} y={y}: {last_error}")
 
 
 def prepare_terrain(bounds: list[float], output_dir: Path, max_level: int = 14, workers: int = 8) -> dict:
+    requested_max_level = max_level
+    max_level = effective_max_level(max_level)
+    if max_level != requested_max_level:
+        print(
+            f"SRTM Terrarium 最高支持层级 {TERRARIUM_MAX_LEVEL}，"
+            f"已将请求的 {requested_max_level} 调整为 {max_level}",
+            flush=True,
+        )
     tiles = tile_list(bounds, max_level)
     missing = [tile for tile in tiles if not (output_dir / str(tile[0]) / str(tile[1]) / f"{tile[2]}.png").exists()]
     downloaded = 0

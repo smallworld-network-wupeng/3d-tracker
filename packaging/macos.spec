@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import json
 import os
 from pathlib import Path
 
@@ -7,6 +8,7 @@ from PyInstaller.building.datastruct import Tree
 
 
 project = Path(SPEC).resolve().parent.parent
+version = json.loads((project / "package.json").read_text(encoding="utf-8"))["version"]
 dependencies = Path(os.environ["TRACKER_MACOS_DEPENDENCIES"])
 
 datas = [
@@ -85,8 +87,8 @@ app = BUNDLE(
     info_plist={
         "CFBundleDisplayName": "3D Tracker",
         "CFBundleName": "3D Tracker",
-        "CFBundleShortVersionString": "0.1.0",
-        "CFBundleVersion": "1",
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": version,
         "LSMinimumSystemVersion": "26.0",
         "NSHighResolutionCapable": True,
     },

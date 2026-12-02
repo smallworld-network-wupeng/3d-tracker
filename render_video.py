@@ -23,7 +23,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from prepare_track import prepare
-from prepare_terrain import prepare_terrain
+from prepare_terrain import effective_max_level, prepare_terrain
 from prepare_imagery import prepare_imagery
 from runtime_paths import IS_BUNDLED, RESOURCE_ROOT, WORK_ROOT, bundled_chromium, configure_runtime_environment
 
@@ -227,17 +227,23 @@ def render(args) -> None:
     WEB_ROOT.mkdir(parents=True, exist_ok=True)
     metadata = prepare(
         args.track.resolve(), WEB_ROOT / "track.json", args.sample_seconds,
-        args.simplify_meters, args.name,
+        args.simplify_meters, args.name, args.gcj02_to_wgs84,
     )
+    terrain_max_level = effective_max_level(args.terrain_max_level)
     browser_config = {
         "fps": args.fps,
+        "terrain_max_level": terrain_max_level,
         "terrain_exaggeration": args.terrain_exaggeration,
+        "imagery_max_level": args.imagery_max_level,
         "imagery_margin_deg": args.imagery_margin_deg,
         "intro_ratio": args.intro_ratio,
         "outro_ratio": args.outro_ratio,
         "camera_pitch_deg": args.camera_pitch_deg,
+        "camera_close_pitch_deg": args.camera_close_pitch_deg,
         "camera_range_m": args.camera_range_m,
         "auto_camera_range": args.auto_camera_range,
+        "camera_follow_scale": args.camera_follow_scale,
+        "camera_follow_min_range_m": args.camera_follow_min_range_m,
         "camera_min_range_m": args.camera_min_range_m,
         "camera_max_range_m": args.camera_max_range_m,
         "camera_fit_horizontal": args.camera_fit_horizontal,
@@ -246,6 +252,10 @@ def render(args) -> None:
         "camera_screen_y": args.camera_screen_y,
         "camera_look_ahead_m": args.camera_look_ahead_m,
         "camera_target_lead": args.camera_target_lead,
+        "camera_smoothing_seconds": args.camera_smoothing_seconds,
+        "camera_smoothing_samples": args.camera_smoothing_samples,
+        "camera_outlier_meters": args.camera_outlier_meters,
+        "camera_transition_seconds": args.camera_transition_seconds,
         "orbit_start_deg": args.orbit_start_deg,
         "orbit_degrees": args.orbit_degrees,
         "overview_heading_deg": args.overview_heading_deg,
@@ -385,7 +395,7 @@ def render(args) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("track", type=Path, help="FIT 或 KML 轨迹文件")
+    parser.add_argument("track", type=Path, help="FIT、GPX 或 KML 轨迹文件")
     parser.add_argument("-o", "--output", type=Path, default=Path("output/track.mp4"))
     parser.add_argument("--seconds", type=float, default=20.0, help="输出视频时长")
     parser.add_argument("--fps", type=int, default=30)
@@ -394,6 +404,10 @@ def main() -> None:
     parser.add_argument("--sample-seconds", type=float, default=5.0)
     parser.add_argument("--simplify-meters", type=float, default=2.0, help="绘制线的平面简化容差")
     parser.add_argument("--name", help="覆盖活动名称")
+    parser.add_argument(
+        "--gcj02-to-wgs84", action="store_true",
+        help="将中国大陆 GCJ-02 坐标纠偏为 WGS-84",
+    )
     parser.add_argument("--terrain-max-level", type=int, default=14)
     parser.add_argument("--terrain-exaggeration", type=float, default=1.35)
     parser.add_argument("--no-terrain", action="store_true", help="使用椭球地表，不加载 SRTM DEM")
@@ -403,7 +417,10 @@ def main() -> None:
     parser.add_argument("--intro-ratio", type=float, default=0.07)
     parser.add_argument("--outro-ratio", type=float, default=0.07)
     parser.add_argument("--camera-pitch-deg", type=float, default=-57.0)
+    parser.add_argument("--camera-close-pitch-deg", type=float)
     parser.add_argument("--camera-range-m", type=float, default=9500.0)
+    parser.add_argument("--camera-follow-scale", type=float, default=1.0)
+    parser.add_argument("--camera-follow-min-range-m", type=float)
     camera_range_group = parser.add_mutually_exclusive_group()
     camera_range_group.add_argument("--auto-camera-range", dest="auto_camera_range", action="store_true")
     camera_range_group.add_argument("--no-auto-camera-range", dest="auto_camera_range", action="store_false")
@@ -416,6 +433,10 @@ def main() -> None:
     parser.add_argument("--camera-screen-y", type=float)
     parser.add_argument("--camera-look-ahead-m", type=float, default=500.0)
     parser.add_argument("--camera-target-lead", type=float, default=0.65)
+    parser.add_argument("--camera-smoothing-seconds", type=float, default=6.0)
+    parser.add_argument("--camera-smoothing-samples", type=int, default=9)
+    parser.add_argument("--camera-outlier-meters", type=float, default=180.0)
+    parser.add_argument("--camera-transition-seconds", type=float, default=1.6)
     parser.add_argument("--orbit-start-deg", type=float, default=18.0)
     parser.add_argument("--orbit-degrees", type=float, default=70.0)
     parser.add_argument("--overview-heading-deg", type=float, default=18.0)
